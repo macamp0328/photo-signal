@@ -289,7 +289,7 @@ low-frequency (interval > 30s) or read-only from existing rAF loops already runn
 - **Visual Regression** (`.github/workflows/visual-regression.yml`): Playwright tests on Mobile Chrome
   with 0.2% pixel tolerance
 - **Auto-Fix** (`.github/workflows/auto-fix-agent-pr.yml`): Auto-formats AI agent PRs (copilot/,
-  claude/) on CI failure
+  claude/); PR code runs with a read-only token, a separate job pushes the fix
 - **Vercel**: Auto-deploys main branch to production
 - **Cloudflare**: Worker deployment for audio proxy
 

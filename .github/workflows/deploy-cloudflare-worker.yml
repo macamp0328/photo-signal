@@ -24,9 +24,16 @@ jobs:
     runs-on: ubuntu-latest
     # For workflow_run: only deploy if CI passed AND cloudflare files changed.
     # For workflow_dispatch: always run.
+    # The `branches: [main]` filter above matches the branch name only, so a fork PR
+    # opened from a branch called "main" passes it. Require a push to this repository
+    # so PR code never runs here with the Cloudflare secrets.
     if: >
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     steps:
       # workflow_run defaults to the default-branch HEAD, which can differ from
       # the commit CI validated. Pin to head_sha so we deploy the exact revision.
@@ -62,7 +69,7 @@ jobs:
         if: steps.changed.outputs.skip != 'true'
         uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22 # wrangler 4 requires Node 22+
           cache: npm
 
       - name: Install dependencies

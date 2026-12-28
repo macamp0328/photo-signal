@@ -1,173 +1,133 @@
 # Auto-fix AI Agent PR Formatting
 #
-# Automatically fixes formatting and linting issues on AI agent PRs
-# (Copilot, Claude Code, and other agents that push to known branch prefixes).
-# Reduces manual work by auto-committing fixes when CI fails.
+# Applies lint:fix and Prettier to AI agent PRs (Copilot, Claude Code, and other
+# agents that push to known branch prefixes) and commits the result back.
+#
+# Security model: code from the PR (npm packages, ESLint/Prettier config) only ever
+# runs in the `format` job, which has a read-only token and no secrets. It hands a
+# patch to the `push` job, which has write access but never runs anything from the PR.
+# Keep it that way: do not add npm/node steps to `push`, and do not switch the trigger
+# to workflow_run or pull_request_target.
 #
 name: Auto-fix Agent PR
 
 on:
-  workflow_run:
-    workflows:
-      - CI
-    types:
-      - completed
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.github/dependabot.yml'
 
-permissions:
-  contents: write
-  pull-requests: write
+concurrency:
+  group: auto-fix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
 
 jobs:
-  auto-fix:
+  format:
     runs-on: ubuntu-latest
-    # Only run on failed CI runs for pull requests from AI agent branches
+    # Only branches in this repository (never forks) that use an AI agent prefix
     if: >
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       (
-        startsWith(github.event.workflow_run.head_branch, 'copilot/') ||
-        startsWith(github.event.workflow_run.head_branch, 'claude/')
+        startsWith(github.head_ref, 'copilot/') ||
+        startsWith(github.head_ref, 'claude/')
       )
+    permissions:
+      contents: read
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
 
     steps:
-      - name: Get PR number
-        id: pr
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const pulls = await github.rest.pulls.list({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              head: `${context.repo.owner}:${context.payload.workflow_run.head_branch}`
-            });
-
-            if (pulls.data.length > 0) {
-              const prNumber = pulls.data[0].number.toString();
-              core.setOutput('number', prNumber);
-            } else {
-              core.setOutput('number', '');
-            }
-
-      - name: Checkout PR branch
-        if: steps.pr.outputs.number != ''
+      - name: Checkout PR commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_branch }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check last commit author
-        if: steps.pr.outputs.number != ''
-        id: guard
-        run: |
-          author="$(git log -1 --pretty=format:'%an')"
-          if [ "$author" = "github-actions[bot]" ]; then
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-            echo "Latest commit authored by bot; skipping."
-          else
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          fi
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true'
         uses: actions/setup-node@v5
         with:
           node-version: '20'
           cache: 'npm'
 
       - name: Install dependencies
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true'
-        run: npm ci
+        run: npm ci --ignore-scripts
 
+      # Errors that cannot be auto-fixed are reported by the CI workflow
       - name: Run lint:fix
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true'
-        run: |
-          npm run lint:fix
-          status=$?
-          echo "lint:fix exit code: $status"
-          if [ $status -ne 0 ]; then
-            echo "::error::npm run lint:fix failed with exit code $status"
-            exit $status
-          fi
+        run: npm run lint:fix
+        continue-on-error: true
 
       - name: Run format
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true'
+        run: npm run format
+
+      # GITHUB_TOKEN cannot push workflow changes, so leave those out of the patch
+      - name: Create patch
+        id: patch
         run: |
-          npm run format
-          status=$?
-          echo "format exit code: $status"
-          if [ $status -ne 0 ]; then
-            echo "::error::npm run format failed with exit code $status"
-            exit $status
+          git diff --binary -- . ':(exclude).github/workflows' > "$RUNNER_TEMP/autofix.patch"
+          if [ -s "$RUNNER_TEMP/autofix.patch" ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check for changes
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true'
-        id: changes
-        run: |
-          if git diff --quiet; then
-            echo "has_changes=false" >> $GITHUB_OUTPUT
-          else
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-          fi
+      - name: Upload patch
+        if: steps.patch.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: autofix-patch
+          path: ${{ runner.temp }}/autofix.patch
+          retention-days: 1
+
+  push:
+    needs: format
+    if: needs.format.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+
+      - name: Download patch
+        uses: actions/download-artifact@v8
+        with:
+          name: autofix-patch
+          path: ${{ runner.temp }}/autofix
 
       - name: Commit and push fixes
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true' && steps.changes.outputs.has_changes == 'true'
+        id: commit
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "Branch moved since the patch was made; a newer run will handle it."
+            exit 0
+          fi
+          git apply --index "$RUNNER_TEMP/autofix/autofix.patch"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add .
           git commit \
             -m "Auto-fix: Run lint:fix and format" \
-            -m $'Automatically applied code formatting and linting fixes.\n\nThis commit was created by the auto-fix-agent-pr workflow.'
+            -m "This commit was created by the auto-fix-agent-pr workflow."
           git push
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
 
       - name: Comment on PR
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true' && steps.changes.outputs.has_changes == 'true'
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const prNumber = ${{ steps.pr.outputs.number }};
+        if: steps.commit.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body "## Auto-fix Applied
 
-            const message = [
-              '## Auto-fix Applied',
-              '',
-              'Formatting and linting issues have been automatically fixed.',
-              '',
-              '**Changes applied:**',
-              '- `npm run lint:fix` - Auto-fixed linting issues',
-              '- `npm run format` - Applied Prettier formatting',
-              '',
-              'CI checks should pass now. No manual intervention needed.'
-            ].join('\n');
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              body: message
-            });
-
-      - name: Comment if no changes needed
-        if: steps.pr.outputs.number != '' && steps.guard.outputs.should_run == 'true' && steps.changes.outputs.has_changes == 'false'
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const prNumber = ${{ steps.pr.outputs.number }};
-
-            const message = [
-              '## No Formatting Changes Needed',
-              '',
-              'Ran `npm run lint:fix` and `npm run format`, but no changes were needed.',
-              '',
-              'The CI failure is likely due to another issue (type errors, test failures, build errors).',
-              '',
-              `Please check the [CI logs](${context.payload.workflow_run.html_url}) for details.`
-            ].join('\n');
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              body: message
-            });
+          Formatting and linting issues were fixed with \`npm run lint:fix\` and \`npm run format\`."

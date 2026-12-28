@@ -53,7 +53,8 @@ concurrency:
 jobs:
   # ── Regular visual regression checks (PR / push / manual run without update) ──
   visual-regression:
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.57 has no browser builds for Ubuntu 26.04 (now ubuntu-latest)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Skip when dispatched specifically to update snapshots — that job handles it
     if: "!(github.event_name == 'workflow_dispatch' && inputs.update_snapshots == 'true')"
@@ -211,7 +212,8 @@ jobs:
 
   # ── Snapshot regeneration (workflow_dispatch with update_snapshots=true only) ──
   update-snapshots:
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.57 has no browser builds for Ubuntu 26.04 (now ubuntu-latest)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'workflow_dispatch' && inputs.update_snapshots == 'true'
 
